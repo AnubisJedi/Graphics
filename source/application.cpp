@@ -5,14 +5,22 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 
+#include <stb_image.h>
+
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace application {
 
@@ -32,6 +40,7 @@ struct Vec3 {
 struct Vertex {
 	float position[3];
 	float normal[3];
+	float uv[2];
 };
 
 struct LineVertex {
@@ -67,8 +76,14 @@ struct GpuSpotLight {
 struct ModelUniform {
 	float model[16];
 	float normalMatrix[16];
-	float albedo[4];
 	float specular[4];
+};
+
+struct SamplingPush {
+	float time;
+	int32_t enabled;
+	float uvScale;
+	float pulse;
 };
 
 struct PushConstants {
@@ -103,10 +118,47 @@ struct Mesh {
 	uint32_t indexCount = 0;
 };
 
+struct GpuTexture {
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+};
+
+enum class MeshId {
+	Sphere,
+	Floor,
+	Wall,
+	Cube,
+};
+
+struct Material {
+	const char* name;
+	const char* albedo;
+	const char* specular;
+	const char* emissive;
+	int albedoIndex = 0;
+	int specularIndex = 0;
+	int emissiveIndex = 0;
+	VkDescriptorSet set = VK_NULL_HANDLE;
+};
+
+struct SceneObject {
+	const char* name;
+	MeshId mesh;
+	float position[3];
+	float rotation[3];
+	float scale[3];
+	int material = 0;
+	int fancy = 0;
+	float specular[3];
+	float shininess = 32.0f;
+};
+
 static_assert(sizeof(SceneUniform) == 144, "SceneUniform must match std140");
 static_assert(sizeof(GpuPointLight) == 32, "GpuPointLight must match std430");
 static_assert(sizeof(GpuSpotLight) == 64, "GpuSpotLight must match std430");
-static_assert(sizeof(ModelUniform) == 160, "ModelUniform must match std140");
+static_assert(sizeof(ModelUniform) == 144, "ModelUniform must match std140");
+static_assert(sizeof(SamplingPush) == 16, "SamplingPush size");
 static_assert(sizeof(PushConstants) == 80, "PushConstants size");
 
 VkPipeline litPipeline = VK_NULL_HANDLE;
@@ -119,49 +171,49 @@ VkDescriptorSetLayout sceneSetLayout = VK_NULL_HANDLE;
 VkDescriptorSetLayout modelSetLayout = VK_NULL_HANDLE;
 VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
 VkDescriptorSet sceneSet = VK_NULL_HANDLE;
-VkDescriptorSet sphereSet = VK_NULL_HANDLE;
-VkDescriptorSet floorSet = VK_NULL_HANDLE;
+VkSampler textureSampler = VK_NULL_HANDLE;
 
 VkShaderModule sphereVertexShader = VK_NULL_HANDLE;
 VkShaderModule sphereFragmentShader = VK_NULL_HANDLE;
 VkShaderModule unlitVertexShader = VK_NULL_HANDLE;
 VkShaderModule unlitFragmentShader = VK_NULL_HANDLE;
 
+VkCommandPool uploadPool = VK_NULL_HANDLE;
+VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+
 Buffer sceneBuffer;
 Buffer pointLightBuffer;
 Buffer spotLightBuffer;
-Buffer sphereModelBuffer;
-Buffer floorModelBuffer;
+Buffer modelBuffer;
 Buffer lineBuffer;
+VkDeviceSize modelStride = 0;
 
 Mesh sphereMesh;
 Mesh floorMesh;
+Mesh wallMesh;
+Mesh cubeMesh;
 
-float cameraPosition[3] = {0.0f, 0.6f, 3.4f};
+std::vector<GpuTexture> textures;
+std::vector<std::string> textureKeys;
+std::vector<Buffer> pendingStaging;
+std::vector<Material> materials;
+std::vector<SceneObject> objects;
+
+float cameraPosition[3] = {0.35f, 1.45f, 6.4f};
 float cameraYaw = 0.0f;
-float cameraPitch = -0.18f;
+float cameraPitch = -0.2f;
 float cameraFov = 60.0f;
 
 float ambientColor[3] = {1.0f, 1.0f, 1.0f};
-float ambientIntensity = 0.08f;
+float ambientIntensity = 0.06f;
 
 float directionalDirection[3] = {-0.35f, -1.0f, -0.25f};
 float directionalColor[3] = {1.0f, 0.98f, 0.95f};
-float directionalIntensity = 0.75f;
+float directionalIntensity = 0.7f;
 
-float spherePosition[3] = {0.0f, 0.0f, 0.0f};
-float angleX = 0.0f;
-float angleY = 0.0f;
-float angleZ = 0.0f;
-float objectScale = 1.0f;
-
-float albedo[3] = {0.2f, 0.55f, 1.0f};
-float specularColor[3] = {1.0f, 1.0f, 1.0f};
-float shininess = 48.0f;
-
-float floorAlbedo[3] = {0.45f, 0.45f, 0.48f};
-float floorSpecular[3] = {0.25f, 0.25f, 0.25f};
-float floorShininess = 24.0f;
+float fancyUvScale = 3.0f;
+float fancyPulse = 1.4f;
+float elapsedTime = 0.0f;
 
 std::vector<PointLight> pointLights;
 std::vector<SpotLight> spotLights;
@@ -260,6 +312,15 @@ Mat4 scaling(float scale)
 	result.data[0] = scale;
 	result.data[5] = scale;
 	result.data[10] = scale;
+	return result;
+}
+
+Mat4 scaling3(float x, float y, float z)
+{
+	Mat4 result = identity();
+	result.data[0] = x;
+	result.data[5] = y;
+	result.data[10] = z;
 	return result;
 }
 
@@ -385,11 +446,36 @@ float radians(float degrees)
 	return degrees * kPi / 180.0f;
 }
 
+std::string resourcePath(const char* relative)
+{
+	FILE* file = std::fopen(relative, "rb");
+	if (file != nullptr) {
+		std::fclose(file);
+		return relative;
+	}
+
+#if defined(__APPLE__)
+	char executable[PATH_MAX];
+	uint32_t executableSize = sizeof(executable);
+	if (_NSGetExecutablePath(executable, &executableSize) == 0) {
+		std::string path = executable;
+		const std::string::size_type slash = path.find_last_of('/');
+		if (slash != std::string::npos) {
+			path.resize(slash + 1);
+		}
+		path += relative;
+		return path;
+	}
+#endif
+	return relative;
+}
+
 std::vector<uint8_t> readShader(const char* filename)
 {
-	FILE* file = std::fopen(filename, "rb");
+	const std::string path = resourcePath(filename);
+	FILE* file = std::fopen(path.c_str(), "rb");
 	if (file == nullptr) {
-		std::cerr << "Cannot open shader: " << filename << '\n';
+		std::cerr << "Cannot open shader: " << path << '\n';
 		return {};
 	}
 
@@ -404,7 +490,7 @@ std::vector<uint8_t> readShader(const char* filename)
 
 	std::vector<uint8_t> buffer(static_cast<size_t>(size));
 	if (std::fread(buffer.data(), 1, buffer.size(), file) != buffer.size()) {
-		std::cerr << "Cannot read shader: " << filename << '\n';
+		std::cerr << "Cannot read shader: " << path << '\n';
 		buffer.clear();
 	}
 	std::fclose(file);
@@ -456,6 +542,28 @@ bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& buffer)
 	return true;
 }
 
+bool createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& buffer)
+{
+	VkBufferCreateInfo info{};
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = size;
+	info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VmaAllocationCreateInfo allocationInfo{};
+	allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	allocationInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+	if (vmaCreateBuffer(graphics::internal::context.allocator, &info, &allocationInfo,
+						&buffer.buffer, &buffer.allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to create device-local buffer\n";
+		return false;
+	}
+
+	buffer.mapped = nullptr;
+	return true;
+}
+
 void destroyBuffer(Buffer& buffer)
 {
 	if (buffer.buffer == VK_NULL_HANDLE) {
@@ -474,20 +582,273 @@ void upload(const Buffer& buffer, const void* data, size_t size)
 		return;
 	}
 	std::memcpy(buffer.mapped, data, size);
-	vmaFlushAllocation(graphics::internal::context.allocator, buffer.allocation, 0, size);
+	vmaFlushAllocation(graphics::internal::context.allocator, buffer.allocation, 0, VK_WHOLE_SIZE);
+}
+
+void destroyTexture(GpuTexture& texture)
+{
+	auto& context = graphics::internal::context;
+	if (texture.view != VK_NULL_HANDLE) {
+		vkDestroyImageView(context.device, texture.view, nullptr);
+		texture.view = VK_NULL_HANDLE;
+	}
+	if (texture.image != VK_NULL_HANDLE) {
+		vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+		texture.image = VK_NULL_HANDLE;
+		texture.allocation = VK_NULL_HANDLE;
+	}
+}
+
+void releaseUploadResources()
+{
+	if (uploadPool != VK_NULL_HANDLE) {
+		vkDestroyCommandPool(graphics::internal::context.device, uploadPool, nullptr);
+		uploadPool = VK_NULL_HANDLE;
+		uploadCmd = VK_NULL_HANDLE;
+	}
+	for (Buffer& staging : pendingStaging) {
+		destroyBuffer(staging);
+	}
+	pendingStaging.clear();
+}
+
+bool beginUploads()
+{
+	auto& context = graphics::internal::context;
+	VkCommandPoolCreateInfo poolInfo{};
+	poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+	poolInfo.queueFamilyIndex = context.graphics_queue_index;
+	if (vkCreateCommandPool(context.device, &poolInfo, nullptr, &uploadPool) != VK_SUCCESS) {
+		std::cerr << "Failed to create upload command pool\n";
+		return false;
+	}
+
+	VkCommandBufferAllocateInfo allocateInfo{};
+	allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocateInfo.commandPool = uploadPool;
+	allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocateInfo.commandBufferCount = 1;
+	if (vkAllocateCommandBuffers(context.device, &allocateInfo, &uploadCmd) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate upload command buffer\n";
+		return false;
+	}
+
+	VkCommandBufferBeginInfo beginInfo{};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vkBeginCommandBuffer(uploadCmd, &beginInfo) != VK_SUCCESS) {
+		std::cerr << "Failed to begin upload command buffer\n";
+		return false;
+	}
+	return true;
+}
+
+bool submitUploads()
+{
+	auto& context = graphics::internal::context;
+	if (vkEndCommandBuffer(uploadCmd) != VK_SUCCESS) {
+		std::cerr << "Failed to end upload command buffer\n";
+		return false;
+	}
+
+	VkSubmitInfo submitInfo{};
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &uploadCmd;
+	if (vkQueueSubmit(context.graphics_queue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+		std::cerr << "Failed to submit texture and mesh upload\n";
+		return false;
+	}
+	if (vkQueueWaitIdle(context.graphics_queue) != VK_SUCCESS) {
+		std::cerr << "Failed to wait for texture and mesh upload\n";
+		return false;
+	}
+
+	releaseUploadResources();
+	return true;
+}
+
+bool uploadDeviceBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage, Buffer& deviceBuffer)
+{
+	Buffer staging{};
+	if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
+		return false;
+	}
+	upload(staging, data, static_cast<size_t>(size));
+	if (!createDeviceBuffer(size, usage, deviceBuffer)) {
+		destroyBuffer(staging);
+		return false;
+	}
+
+	VkBufferCopy region{};
+	region.size = size;
+	vkCmdCopyBuffer(uploadCmd, staging.buffer, deviceBuffer.buffer, 1, &region);
+	pendingStaging.push_back(staging);
+	return true;
+}
+
+void transitionImage(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout, VkAccessFlags srcAccess, VkAccessFlags dstAccess, VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage)
+{
+	VkImageMemoryBarrier barrier{};
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.oldLayout = oldLayout;
+	barrier.newLayout = newLayout;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = image;
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.layerCount = 1;
+	barrier.srcAccessMask = srcAccess;
+	barrier.dstAccessMask = dstAccess;
+	vkCmdPipelineBarrier(uploadCmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+
+int loadTextureFile(const char* relativePath, VkFormat format)
+{
+	const std::string key = std::string(relativePath) + ":" + std::to_string(static_cast<int>(format));
+	for (size_t i = 0; i < textureKeys.size(); ++i) {
+		if (textureKeys[i] == key) {
+			return static_cast<int>(i);
+		}
+	}
+
+	const std::string path = resourcePath(relativePath);
+	int width = 0;
+	int height = 0;
+	int channels = 0;
+	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
+	if (pixels == nullptr || width <= 0 || height <= 0) {
+		std::cerr << "Failed to load image: " << path << '\n';
+		return -1;
+	}
+
+	const VkDeviceSize imageSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4;
+	Buffer staging{};
+	if (!createBuffer(imageSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) {
+		stbi_image_free(pixels);
+		return -1;
+	}
+	upload(staging, pixels, static_cast<size_t>(imageSize));
+	stbi_image_free(pixels);
+
+	GpuTexture texture{};
+	VkImageCreateInfo imageInfo{};
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.format = format;
+	imageInfo.extent.width = static_cast<uint32_t>(width);
+	imageInfo.extent.height = static_cast<uint32_t>(height);
+	imageInfo.extent.depth = 1;
+	imageInfo.mipLevels = 1;
+	imageInfo.arrayLayers = 1;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	VmaAllocationCreateInfo allocationInfo{};
+	allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	allocationInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	if (vmaCreateImage(graphics::internal::context.allocator, &imageInfo, &allocationInfo, &texture.image, &texture.allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to create image: " << path << '\n';
+		destroyBuffer(staging);
+		return -1;
+	}
+
+	transitionImage(texture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+	VkBufferImageCopy region{};
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent = {imageInfo.extent.width, imageInfo.extent.height, 1};
+	vkCmdCopyBufferToImage(uploadCmd, staging.buffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	transitionImage(texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+	VkImageViewCreateInfo viewInfo{};
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = texture.image;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = format;
+	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	viewInfo.subresourceRange.levelCount = 1;
+	viewInfo.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(graphics::internal::context.device, &viewInfo, nullptr, &texture.view) != VK_SUCCESS) {
+		std::cerr << "Failed to create image view: " << path << '\n';
+		destroyTexture(texture);
+		destroyBuffer(staging);
+		return -1;
+	}
+
+	pendingStaging.push_back(staging);
+	textures.push_back(texture);
+	textureKeys.push_back(key);
+	std::cout << "Loaded texture " << path << " (" << width << "x" << height << ")\n";
+	return static_cast<int>(textures.size() - 1);
+}
+
+bool createSampler()
+{
+	VkSamplerCreateInfo info{};
+	info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+	info.magFilter = VK_FILTER_LINEAR;
+	info.minFilter = VK_FILTER_LINEAR;
+	info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+	info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	info.maxAnisotropy = 1.0f;
+	info.maxLod = 0.0f;
+	if (vkCreateSampler(graphics::internal::context.device, &info, nullptr, &textureSampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create sampler\n";
+		return false;
+	}
+	return true;
+}
+
+void addQuad(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec3 normal, float uScale, float vScale)
+{
+	const uint32_t base = static_cast<uint32_t>(vertices.size());
+	const Vec3 corners[4] = {a, b, c, d};
+	const float uvs[4][2] = {
+		{0.0f, 0.0f},
+		{uScale, 0.0f},
+		{uScale, vScale},
+		{0.0f, vScale},
+	};
+	for (int i = 0; i < 4; ++i) {
+		Vertex vertex{};
+		vertex.position[0] = corners[i].x;
+		vertex.position[1] = corners[i].y;
+		vertex.position[2] = corners[i].z;
+		vertex.normal[0] = normal.x;
+		vertex.normal[1] = normal.y;
+		vertex.normal[2] = normal.z;
+		vertex.uv[0] = uvs[i][0];
+		vertex.uv[1] = uvs[i][1];
+		vertices.push_back(vertex);
+	}
+	indices.push_back(base);
+	indices.push_back(base + 1);
+	indices.push_back(base + 2);
+	indices.push_back(base);
+	indices.push_back(base + 2);
+	indices.push_back(base + 3);
 }
 
 bool createMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& indices, Mesh& mesh)
 {
 	mesh.indexCount = static_cast<uint32_t>(indices.size());
-	if (!createBuffer(vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.vertices)) {
+	if (!uploadDeviceBuffer(vertices.data(), vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.vertices)) {
 		return false;
 	}
-	if (!createBuffer(indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mesh.indices)) {
+	if (!uploadDeviceBuffer(indices.data(), indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mesh.indices)) {
+		destroyBuffer(mesh.vertices);
+		mesh.indexCount = 0;
 		return false;
 	}
-	upload(mesh.vertices, vertices.data(), vertices.size() * sizeof(Vertex));
-	upload(mesh.indices, indices.data(), indices.size() * sizeof(uint32_t));
 	return true;
 }
 
@@ -519,6 +880,8 @@ bool createSphereMesh()
 			vertex.normal[0] = x;
 			vertex.normal[1] = y;
 			vertex.normal[2] = z;
+			vertex.uv[0] = u;
+			vertex.uv[1] = v;
 			vertices.push_back(vertex);
 		}
 	}
@@ -544,14 +907,50 @@ bool createSphereMesh()
 
 bool createFloorMesh()
 {
-	const Vertex vertices[] = {
-		{{-1.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}},
-		{{1.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}},
-		{{1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}},
-		{{-1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}},
-	};
-	const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
-	return createMesh({vertices, vertices + 4}, {indices, indices + 6}, floorMesh);
+	std::vector<Vertex> vertices;
+	std::vector<uint32_t> indices;
+	addQuad(vertices, indices, vec3(-1.0f, 0.0f, -1.0f), vec3(1.0f, 0.0f, -1.0f), vec3(1.0f, 0.0f, 1.0f), vec3(-1.0f, 0.0f, 1.0f), vec3(0.0f, 1.0f, 0.0f), 6.0f, 6.0f);
+	return createMesh(vertices, indices, floorMesh);
+}
+
+bool createWallMesh()
+{
+	std::vector<Vertex> vertices;
+	std::vector<uint32_t> indices;
+	addQuad(vertices, indices, vec3(-1.0f, -1.0f, 0.0f), vec3(1.0f, -1.0f, 0.0f), vec3(1.0f, 1.0f, 0.0f), vec3(-1.0f, 1.0f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 4.0f, 2.0f);
+	return createMesh(vertices, indices, wallMesh);
+}
+
+bool createCubeMesh()
+{
+	std::vector<Vertex> vertices;
+	std::vector<uint32_t> indices;
+	const float h = 0.5f;
+	addQuad(vertices, indices, vec3(-h, -h, h), vec3(h, -h, h), vec3(h, h, h), vec3(-h, h, h), vec3(0.0f, 0.0f, 1.0f), 1.0f, 1.0f);
+	addQuad(vertices, indices, vec3(h, -h, -h), vec3(-h, -h, -h), vec3(-h, h, -h), vec3(h, h, -h), vec3(0.0f, 0.0f, -1.0f), 1.0f, 1.0f);
+	addQuad(vertices, indices, vec3(h, -h, h), vec3(h, -h, -h), vec3(h, h, -h), vec3(h, h, h), vec3(1.0f, 0.0f, 0.0f), 1.0f, 1.0f);
+	addQuad(vertices, indices, vec3(-h, -h, -h), vec3(-h, -h, h), vec3(-h, h, h), vec3(-h, h, -h), vec3(-1.0f, 0.0f, 0.0f), 1.0f, 1.0f);
+	addQuad(vertices, indices, vec3(-h, h, h), vec3(h, h, h), vec3(h, h, -h), vec3(-h, h, -h), vec3(0.0f, 1.0f, 0.0f), 1.0f, 1.0f);
+	addQuad(vertices, indices, vec3(-h, -h, -h), vec3(h, -h, -h), vec3(h, -h, h), vec3(-h, -h, h), vec3(0.0f, -1.0f, 0.0f), 1.0f, 1.0f);
+	return createMesh(vertices, indices, cubeMesh);
+}
+
+bool loadMaterials()
+{
+	if (loadTextureFile("assets/black.png", VK_FORMAT_R8G8B8A8_UNORM) != 0) {
+		std::cerr << "Black fallback texture must be texture 0\n";
+		return false;
+	}
+
+	for (Material& material : materials) {
+		material.albedoIndex = loadTextureFile(material.albedo, VK_FORMAT_R8G8B8A8_SRGB);
+		material.specularIndex = material.specular == nullptr ? 0 : loadTextureFile(material.specular, VK_FORMAT_R8G8B8A8_UNORM);
+		material.emissiveIndex = material.emissive == nullptr ? 0 : loadTextureFile(material.emissive, VK_FORMAT_R8G8B8A8_UNORM);
+		if (material.albedoIndex < 0 || material.specularIndex < 0 || material.emissiveIndex < 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool createDescriptors()
@@ -583,97 +982,122 @@ bool createDescriptors()
 		return false;
 	}
 
-	VkDescriptorSetLayoutBinding modelBinding{};
-	modelBinding.binding = 0;
-	modelBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	modelBinding.descriptorCount = 1;
-	modelBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutBinding modelBindings[4]{};
+	modelBindings[0].binding = 0;
+	modelBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	modelBindings[0].descriptorCount = 1;
+	modelBindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+	for (uint32_t binding = 1; binding <= 3; ++binding) {
+		modelBindings[binding].binding = binding;
+		modelBindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		modelBindings[binding].descriptorCount = 1;
+		modelBindings[binding].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
 
 	VkDescriptorSetLayoutCreateInfo modelLayoutInfo{};
 	modelLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	modelLayoutInfo.bindingCount = 1;
-	modelLayoutInfo.pBindings = &modelBinding;
+	modelLayoutInfo.bindingCount = 4;
+	modelLayoutInfo.pBindings = modelBindings;
 	if (vkCreateDescriptorSetLayout(device, &modelLayoutInfo, nullptr, &modelSetLayout) != VK_SUCCESS) {
 		std::cerr << "Failed to create model descriptor set layout\n";
 		return false;
 	}
 
-	VkDescriptorPoolSize poolSizes[2]{};
+	VkDescriptorPoolSize poolSizes[4]{};
 	poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	poolSizes[0].descriptorCount = 3;
+	poolSizes[0].descriptorCount = 1;
 	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	poolSizes[1].descriptorCount = 2;
+	poolSizes[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	poolSizes[2].descriptorCount = static_cast<uint32_t>(materials.size());
+	poolSizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	poolSizes[3].descriptorCount = static_cast<uint32_t>(materials.size() * 3);
 
 	VkDescriptorPoolCreateInfo poolInfo{};
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	poolInfo.maxSets = 3;
-	poolInfo.poolSizeCount = 2;
+	poolInfo.maxSets = static_cast<uint32_t>(1 + materials.size());
+	poolInfo.poolSizeCount = 4;
 	poolInfo.pPoolSizes = poolSizes;
 	if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
 		std::cerr << "Failed to create descriptor pool\n";
 		return false;
 	}
 
-	const VkDescriptorSetLayout layouts[] = {sceneSetLayout, modelSetLayout, modelSetLayout};
-	VkDescriptorSet sets[3]{};
+	std::vector<VkDescriptorSetLayout> layouts(1 + materials.size(), modelSetLayout);
+	layouts[0] = sceneSetLayout;
+	std::vector<VkDescriptorSet> sets(layouts.size());
 
 	VkDescriptorSetAllocateInfo allocateInfo{};
 	allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	allocateInfo.descriptorPool = descriptorPool;
-	allocateInfo.descriptorSetCount = 3;
-	allocateInfo.pSetLayouts = layouts;
-	if (vkAllocateDescriptorSets(device, &allocateInfo, sets) != VK_SUCCESS) {
+	allocateInfo.descriptorSetCount = static_cast<uint32_t>(layouts.size());
+	allocateInfo.pSetLayouts = layouts.data();
+	if (vkAllocateDescriptorSets(device, &allocateInfo, sets.data()) != VK_SUCCESS) {
 		std::cerr << "Failed to allocate descriptor sets\n";
 		return false;
 	}
 
 	sceneSet = sets[0];
-	sphereSet = sets[1];
-	floorSet = sets[2];
+	for (size_t i = 0; i < materials.size(); ++i) {
+		materials[i].set = sets[i + 1];
+	}
 
 	VkDescriptorBufferInfo sceneInfo{sceneBuffer.buffer, 0, sizeof(SceneUniform)};
 	VkDescriptorBufferInfo pointInfo{pointLightBuffer.buffer, 0, VK_WHOLE_SIZE};
 	VkDescriptorBufferInfo spotInfo{spotLightBuffer.buffer, 0, VK_WHOLE_SIZE};
-	VkDescriptorBufferInfo sphereInfo{sphereModelBuffer.buffer, 0, sizeof(ModelUniform)};
-	VkDescriptorBufferInfo floorInfo{floorModelBuffer.buffer, 0, sizeof(ModelUniform)};
 
-	VkWriteDescriptorSet writes[5]{};
-	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[0].dstSet = sceneSet;
-	writes[0].dstBinding = 0;
-	writes[0].descriptorCount = 1;
-	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writes[0].pBufferInfo = &sceneInfo;
+	VkWriteDescriptorSet sceneWrites[3]{};
+	sceneWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	sceneWrites[0].dstSet = sceneSet;
+	sceneWrites[0].dstBinding = 0;
+	sceneWrites[0].descriptorCount = 1;
+	sceneWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	sceneWrites[0].pBufferInfo = &sceneInfo;
 
-	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[1].dstSet = sceneSet;
-	writes[1].dstBinding = 1;
-	writes[1].descriptorCount = 1;
-	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writes[1].pBufferInfo = &pointInfo;
+	sceneWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	sceneWrites[1].dstSet = sceneSet;
+	sceneWrites[1].dstBinding = 1;
+	sceneWrites[1].descriptorCount = 1;
+	sceneWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	sceneWrites[1].pBufferInfo = &pointInfo;
 
-	writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[2].dstSet = sceneSet;
-	writes[2].dstBinding = 2;
-	writes[2].descriptorCount = 1;
-	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writes[2].pBufferInfo = &spotInfo;
+	sceneWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	sceneWrites[2].dstSet = sceneSet;
+	sceneWrites[2].dstBinding = 2;
+	sceneWrites[2].descriptorCount = 1;
+	sceneWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	sceneWrites[2].pBufferInfo = &spotInfo;
+	vkUpdateDescriptorSets(device, 3, sceneWrites, 0, nullptr);
 
-	writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[3].dstSet = sphereSet;
-	writes[3].dstBinding = 0;
-	writes[3].descriptorCount = 1;
-	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writes[3].pBufferInfo = &sphereInfo;
+	for (Material& material : materials) {
+		VkDescriptorBufferInfo modelInfo{modelBuffer.buffer, 0, sizeof(ModelUniform)};
+		VkDescriptorImageInfo images[3]{};
+		const int textureIndices[3] = {material.albedoIndex, material.specularIndex, material.emissiveIndex};
+		for (int i = 0; i < 3; ++i) {
+			images[i].sampler = textureSampler;
+			images[i].imageView = textures[textureIndices[i]].view;
+			images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		}
 
-	writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[4].dstSet = floorSet;
-	writes[4].dstBinding = 0;
-	writes[4].descriptorCount = 1;
-	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writes[4].pBufferInfo = &floorInfo;
+		VkWriteDescriptorSet writes[4]{};
+		writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[0].dstSet = material.set;
+		writes[0].dstBinding = 0;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		writes[0].pBufferInfo = &modelInfo;
+		for (uint32_t binding = 1; binding <= 3; ++binding) {
+			writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[binding].dstSet = material.set;
+			writes[binding].dstBinding = binding;
+			writes[binding].descriptorCount = 1;
+			writes[binding].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writes[binding].pImageInfo = &images[binding - 1];
+		}
+		vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+	}
 
-	vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
 	return true;
 }
 
@@ -694,7 +1118,7 @@ bool createLitPipeline()
 	binding.stride = sizeof(Vertex);
 	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-	VkVertexInputAttributeDescription attributes[2]{};
+	VkVertexInputAttributeDescription attributes[3]{};
 	attributes[0].location = 0;
 	attributes[0].binding = 0;
 	attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
@@ -703,12 +1127,16 @@ bool createLitPipeline()
 	attributes[1].binding = 0;
 	attributes[1].format = VK_FORMAT_R32G32B32_SFLOAT;
 	attributes[1].offset = offsetof(Vertex, normal);
+	attributes[2].location = 2;
+	attributes[2].binding = 0;
+	attributes[2].format = VK_FORMAT_R32G32_SFLOAT;
+	attributes[2].offset = offsetof(Vertex, uv);
 
 	VkPipelineVertexInputStateCreateInfo vertexInput{};
 	vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	vertexInput.vertexBindingDescriptionCount = 1;
 	vertexInput.pVertexBindingDescriptions = &binding;
-	vertexInput.vertexAttributeDescriptionCount = 2;
+	vertexInput.vertexAttributeDescriptionCount = 3;
 	vertexInput.pVertexAttributeDescriptions = attributes;
 
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
@@ -753,11 +1181,18 @@ bool createLitPipeline()
 	dynamicState.dynamicStateCount = 2;
 	dynamicState.pDynamicStates = dynamicStates;
 
+	VkPushConstantRange samplingRange{};
+	samplingRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	samplingRange.offset = 0;
+	samplingRange.size = sizeof(SamplingPush);
+
 	const VkDescriptorSetLayout setLayouts[] = {sceneSetLayout, modelSetLayout};
 	VkPipelineLayoutCreateInfo layoutInfo{};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	layoutInfo.setLayoutCount = 2;
 	layoutInfo.pSetLayouts = setLayouts;
+	layoutInfo.pushConstantRangeCount = 1;
+	layoutInfo.pPushConstantRanges = &samplingRange;
 	if (vkCreatePipelineLayout(graphics::internal::context.device, &layoutInfo, nullptr, &litPipelineLayout) != VK_SUCCESS) {
 		std::cerr << "Failed to create lit pipeline layout\n";
 		return false;
@@ -929,6 +1364,7 @@ void destroyMesh(Mesh& mesh)
 void cleanup()
 {
 	auto& context = graphics::internal::context;
+	releaseUploadResources();
 	if (context.device == VK_NULL_HANDLE) {
 		return;
 	}
@@ -960,8 +1396,9 @@ void cleanup()
 		vkDestroyDescriptorPool(context.device, descriptorPool, nullptr);
 		descriptorPool = VK_NULL_HANDLE;
 		sceneSet = VK_NULL_HANDLE;
-		sphereSet = VK_NULL_HANDLE;
-		floorSet = VK_NULL_HANDLE;
+		for (Material& material : materials) {
+			material.set = VK_NULL_HANDLE;
+		}
 	}
 	if (sceneSetLayout != VK_NULL_HANDLE) {
 		vkDestroyDescriptorSetLayout(context.device, sceneSetLayout, nullptr);
@@ -970,6 +1407,10 @@ void cleanup()
 	if (modelSetLayout != VK_NULL_HANDLE) {
 		vkDestroyDescriptorSetLayout(context.device, modelSetLayout, nullptr);
 		modelSetLayout = VK_NULL_HANDLE;
+	}
+	if (textureSampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, textureSampler, nullptr);
+		textureSampler = VK_NULL_HANDLE;
 	}
 
 	VkShaderModule* shaders[] = {&sphereVertexShader, &sphereFragmentShader, &unlitVertexShader, &unlitFragmentShader};
@@ -980,14 +1421,21 @@ void cleanup()
 		}
 	}
 
+	for (GpuTexture& texture : textures) {
+		destroyTexture(texture);
+	}
+	textures.clear();
+	textureKeys.clear();
+
 	destroyBuffer(sceneBuffer);
 	destroyBuffer(pointLightBuffer);
 	destroyBuffer(spotLightBuffer);
-	destroyBuffer(sphereModelBuffer);
-	destroyBuffer(floorModelBuffer);
+	destroyBuffer(modelBuffer);
 	destroyBuffer(lineBuffer);
 	destroyMesh(sphereMesh);
 	destroyMesh(floorMesh);
+	destroyMesh(wallMesh);
+	destroyMesh(cubeMesh);
 }
 
 void packColor(const float color[3], float intensity, float out[4])
@@ -998,31 +1446,43 @@ void packColor(const float color[3], float intensity, float out[4])
 	out[3] = intensity;
 }
 
-void writeModelUniform(Buffer& buffer, const Mat4& model, const float albedoRgb[3], const float specularRgb[3], float specularPower)
+Mat4 objectMatrix(const SceneObject& object)
+{
+	Mat4 model = translation(object.position[0], object.position[1], object.position[2]);
+	model = multiply(model, rotationZ(object.rotation[2]));
+	model = multiply(model, rotationY(object.rotation[1]));
+	model = multiply(model, rotationX(object.rotation[0]));
+	model = multiply(model, scaling3(object.scale[0], object.scale[1], object.scale[2]));
+	return model;
+}
+
+void writeModelUniform(uint32_t index, const SceneObject& object)
 {
 	ModelUniform uniform{};
+	const Mat4 model = objectMatrix(object);
 	const Mat4 normals = normalMatrix(model);
 	std::memcpy(uniform.model, model.data, sizeof(uniform.model));
 	std::memcpy(uniform.normalMatrix, normals.data, sizeof(uniform.normalMatrix));
-	uniform.albedo[0] = albedoRgb[0];
-	uniform.albedo[1] = albedoRgb[1];
-	uniform.albedo[2] = albedoRgb[2];
-	uniform.albedo[3] = 1.0f;
-	uniform.specular[0] = specularRgb[0];
-	uniform.specular[1] = specularRgb[1];
-	uniform.specular[2] = specularRgb[2];
-	uniform.specular[3] = specularPower;
-	upload(buffer, &uniform, sizeof(uniform));
+	uniform.specular[0] = object.specular[0];
+	uniform.specular[1] = object.specular[1];
+	uniform.specular[2] = object.specular[2];
+	uniform.specular[3] = object.shininess;
+	std::memcpy(static_cast<char*>(modelBuffer.mapped) + static_cast<size_t>(index) * static_cast<size_t>(modelStride), &uniform, sizeof(uniform));
 }
 
-Mat4 sphereModelMatrix()
+const Mesh& meshFor(MeshId mesh)
 {
-	Mat4 model = translation(spherePosition[0], spherePosition[1], spherePosition[2]);
-	model = multiply(model, rotationZ(angleZ));
-	model = multiply(model, rotationY(angleY));
-	model = multiply(model, rotationX(angleX));
-	model = multiply(model, scaling(objectScale));
-	return model;
+	switch (mesh) {
+	case MeshId::Sphere:
+		return sphereMesh;
+	case MeshId::Floor:
+		return floorMesh;
+	case MeshId::Wall:
+		return wallMesh;
+	case MeshId::Cube:
+		return cubeMesh;
+	}
+	return sphereMesh;
 }
 
 void appendLine(std::vector<LineVertex>& lines, Vec3 a, Vec3 b)
@@ -1094,49 +1554,141 @@ void drawUnlitSphere(VkCommandBuffer commandBuffer, const Mat4& viewProjection, 
 	drawIndexed(commandBuffer, sphereMesh);
 }
 
-} // namespace
-
-bool initialize()
+SceneObject makeObject(const char* name, MeshId mesh, Vec3 position, Vec3 rotation, Vec3 scale, int material, int fancy, float shininess)
 {
+	SceneObject object{};
+	object.name = name;
+	object.mesh = mesh;
+	object.position[0] = position.x;
+	object.position[1] = position.y;
+	object.position[2] = position.z;
+	object.rotation[0] = rotation.x;
+	object.rotation[1] = rotation.y;
+	object.rotation[2] = rotation.z;
+	object.scale[0] = scale.x;
+	object.scale[1] = scale.y;
+	object.scale[2] = scale.z;
+	object.material = material;
+	object.fancy = fancy;
+	object.specular[0] = 1.0f;
+	object.specular[1] = 1.0f;
+	object.specular[2] = 1.0f;
+	object.shininess = shininess;
+	return object;
+}
+
+void setupDefaultScene()
+{
+	materials = {
+		{"Tiles", "assets/albedo_tiles.png", "assets/specular_tiles.png", nullptr},
+		{"Plaster", "assets/albedo_plaster.png", nullptr, nullptr},
+		{"Bricks", "assets/albedo_bricks.png", "assets/specular_bricks.png", nullptr},
+		{"Marble", "assets/albedo_marble.png", "assets/specular_marble.png", "assets/emissive_perlin.png"},
+		{"Metal", "assets/albedo_metal.png", "assets/specular_metal.png", nullptr},
+		{"Wood", "assets/albedo_wood.png", nullptr, nullptr},
+	};
+
+	objects.clear();
+	objects.push_back(makeObject("Sphere", MeshId::Sphere, vec3(0.15f, -0.04f, 0.2f), vec3(0.0f, 0.4f, 0.0f), vec3(1.0f, 1.0f, 1.0f), 3, 1, 56.0f));
+	objects.push_back(makeObject("Floor", MeshId::Floor, vec3(0.0f, -1.05f, 0.0f), vec3(0.0f, 0.0f, 0.0f), vec3(5.0f, 1.0f, 5.0f), 0, 0, 24.0f));
+	objects.push_back(makeObject("Back wall", MeshId::Wall, vec3(0.0f, 1.35f, -5.0f), vec3(0.0f, 0.0f, 0.0f), vec3(5.0f, 2.4f, 1.0f), 2, 0, 12.0f));
+	objects.push_back(makeObject("Left wall", MeshId::Wall, vec3(-5.0f, 1.35f, 0.0f), vec3(0.0f, kPi * 0.5f, 0.0f), vec3(5.0f, 2.4f, 1.0f), 1, 0, 8.0f));
+	objects.push_back(makeObject("Right wall", MeshId::Wall, vec3(5.0f, 1.35f, 0.0f), vec3(0.0f, -kPi * 0.5f, 0.0f), vec3(5.0f, 2.4f, 1.0f), 1, 0, 8.0f));
+	objects.push_back(makeObject("Metal box", MeshId::Cube, vec3(-1.7f, -0.45f, 1.25f), vec3(0.0f, 0.5f, 0.0f), vec3(1.2f, 1.2f, 1.2f), 4, 0, 96.0f));
+	objects.push_back(makeObject("Wood box", MeshId::Cube, vec3(1.75f, -0.62f, -0.55f), vec3(0.0f, -0.4f, 0.0f), vec3(1.5f, 0.85f, 1.05f), 5, 0, 16.0f));
+
 	pointLights.clear();
 	spotLights.clear();
 
 	PointLight point{};
-	point.position[0] = 1.7f;
-	point.position[1] = 1.5f;
-	point.position[2] = 1.1f;
+	point.position[0] = 1.5f;
+	point.position[1] = 2.1f;
+	point.position[2] = 1.4f;
 	point.color[0] = 1.0f;
-	point.color[1] = 0.62f;
-	point.color[2] = 0.28f;
-	point.intensity = 14.0f;
+	point.color[1] = 0.72f;
+	point.color[2] = 0.45f;
+	point.intensity = 18.0f;
 	pointLights.push_back(point);
 
 	SpotLight spot{};
-	spot.position[0] = -2.1f;
-	spot.position[1] = 2.5f;
-	spot.position[2] = 1.3f;
-	spot.direction[0] = 2.1f;
-	spot.direction[1] = -2.5f;
-	spot.direction[2] = -1.3f;
-	spot.color[0] = 0.65f;
-	spot.color[1] = 0.82f;
+	spot.position[0] = -2.4f;
+	spot.position[1] = 2.8f;
+	spot.position[2] = 2.2f;
+	spot.direction[0] = 2.2f;
+	spot.direction[1] = -2.6f;
+	spot.direction[2] = -1.8f;
+	spot.color[0] = 0.7f;
+	spot.color[1] = 0.84f;
 	spot.color[2] = 1.0f;
-	spot.intensity = 36.0f;
+	spot.intensity = 42.0f;
 	spot.innerAngle = 12.0f;
 	spot.outerAngle = 26.0f;
 	spotLights.push_back(spot);
+}
 
-	if (!createSphereMesh() || !createFloorMesh()) {
+const char* materialNameGetter(void* data, int index)
+{
+	const auto* items = static_cast<const std::vector<Material>*>(data);
+	if (index < 0 || index >= static_cast<int>(items->size())) {
+		return nullptr;
+	}
+	return (*items)[index].name;
+}
+
+void editObject(SceneObject& object, bool sphereControls)
+{
+	ImGui::PushID(object.name);
+	ImGui::DragFloat3("Position", object.position, 0.02f, -8.0f, 8.0f);
+	if (sphereControls) {
+		ImGui::SliderAngle("Rotation X", &object.rotation[0], -180.0f, 180.0f);
+		ImGui::SliderAngle("Rotation Y", &object.rotation[1], -180.0f, 180.0f);
+		ImGui::SliderAngle("Rotation Z", &object.rotation[2], -180.0f, 180.0f);
+	}
+	ImGui::DragFloat3("Scale", object.scale, 0.02f, 0.05f, 12.0f);
+	ImGui::Combo("Texture", &object.material, materialNameGetter, &materials, static_cast<int>(materials.size()));
+	ImGui::ColorEdit3("Specular color", object.specular);
+	ImGui::SliderFloat("Shininess", &object.shininess, 1.0f, 128.0f);
+	if (sphereControls) {
+		bool enabled = object.fancy != 0;
+		if (ImGui::Checkbox("Non-trivial sampling", &enabled)) {
+			object.fancy = enabled ? 1 : 0;
+		}
+		ImGui::SliderFloat("Sampling UV scale", &fancyUvScale, 1.0f, 8.0f);
+		ImGui::SliderFloat("Sampling pulse", &fancyPulse, 0.2f, 5.0f);
+	}
+	ImGui::PopID();
+}
+
+} // namespace
+
+bool initialize()
+{
+	setupDefaultScene();
+
+	VkPhysicalDeviceProperties properties{};
+	vkGetPhysicalDeviceProperties(graphics::internal::context.physical_device, &properties);
+	const VkDeviceSize alignment = std::max(properties.limits.minUniformBufferOffsetAlignment, VkDeviceSize{1});
+	modelStride = (sizeof(ModelUniform) + alignment - 1) & ~(alignment - 1);
+
+	if (!beginUploads()) {
+		cleanup();
+		return false;
+	}
+	if (!createSphereMesh() || !createFloorMesh() || !createWallMesh() || !createCubeMesh() || !loadMaterials()) {
+		cleanup();
+		return false;
+	}
+	if (!submitUploads() || !createSampler()) {
 		cleanup();
 		return false;
 	}
 
+	const VkDeviceSize modelBytes = modelStride * static_cast<VkDeviceSize>(objects.size());
 	const bool buffersOk =
 		createBuffer(sizeof(SceneUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sceneBuffer) &&
 		createBuffer(sizeof(GpuPointLight) * kMaxPointLights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, pointLightBuffer) &&
 		createBuffer(sizeof(GpuSpotLight) * kMaxSpotLights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, spotLightBuffer) &&
-		createBuffer(sizeof(ModelUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, sphereModelBuffer) &&
-		createBuffer(sizeof(ModelUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, floorModelBuffer) &&
+		createBuffer(modelBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, modelBuffer) &&
 		createBuffer(sizeof(LineVertex) * kMaxLineVertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, lineBuffer);
 
 	if (!buffersOk || !createDescriptors() || !createPipelines()) {
@@ -1144,6 +1696,7 @@ bool initialize()
 		return false;
 	}
 
+	std::cout << "Dynamic model uniform stride: " << modelStride << " bytes, objects: " << objects.size() << '\n';
 	return true;
 }
 
@@ -1154,6 +1707,7 @@ void shutdown()
 
 void update(double time)
 {
+	elapsedTime = static_cast<float>(time);
 	float dt = static_cast<float>(time - lastTime);
 	lastTime = time;
 	if (dt < 0.0f || dt > 0.1f) {
@@ -1215,10 +1769,11 @@ void update(double time)
 		}
 	}
 
-	ImGui::SetNextWindowSize(ImVec2(400.0f, 680.0f), ImGuiCond_FirstUseEver);
-	ImGui::Begin("Lab 2 - Camera and lighting");
-	ImGui::TextUnformatted("Variant 5: sphere, 110 vertices");
-	ImGui::TextUnformatted("Look: left drag. Move: WASD, Q/E.");
+	ImGui::SetNextWindowSize(ImVec2(440.0f, 760.0f), ImGuiCond_FirstUseEver);
+	ImGui::Begin("Lab 3 - Texturing");
+	ImGui::TextUnformatted("Variant 5 sphere. Look: left drag. Move: WASD, Q/E.");
+	ImGui::TextUnformatted("Each texture is its own descriptor set. Model data is one dynamic uniform buffer.");
+	ImGui::TextUnformatted("Plaster and wood use the 1x1 black map where specular or emissive is missing.");
 	ImGui::Checkbox("Show light gizmos", &showLightGizmos);
 
 	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1231,6 +1786,7 @@ void update(double time)
 	if (ImGui::CollapsingHeader("Ambient", ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::ColorEdit3("Ambient color", ambientColor);
 		ImGui::SliderFloat("Ambient intensity", &ambientIntensity, 0.0f, 1.0f);
+		ImGui::TextUnformatted("Lower ambient to see the marble emissive veins.");
 	}
 
 	if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1239,18 +1795,16 @@ void update(double time)
 		ImGui::SliderFloat("Directional intensity", &directionalIntensity, 0.0f, 3.0f);
 	}
 
-	if (ImGui::CollapsingHeader("Sphere", ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::DragFloat3("Position##sphere", spherePosition, 0.02f, -5.0f, 5.0f);
-		ImGui::SliderAngle("Rotation X", &angleX, -180.0f, 180.0f);
-		ImGui::SliderAngle("Rotation Y", &angleY, -180.0f, 180.0f);
-		ImGui::SliderAngle("Rotation Z", &angleZ, -180.0f, 180.0f);
-		ImGui::SliderFloat("Scale", &objectScale, 0.1f, 3.0f);
-		ImGui::ColorEdit3("Albedo", albedo);
-		ImGui::ColorEdit3("Specular color", specularColor);
-		ImGui::SliderFloat("Shininess", &shininess, 1.0f, 128.0f);
+	if (!objects.empty() && ImGui::CollapsingHeader("Sphere", ImGuiTreeNodeFlags_DefaultOpen)) {
+		editObject(objects[0], true);
+	}
+	for (size_t i = 1; i < objects.size(); ++i) {
+		if (ImGui::CollapsingHeader(objects[i].name)) {
+			editObject(objects[i], false);
+		}
 	}
 
-	if (ImGui::CollapsingHeader("Point lights", ImGuiTreeNodeFlags_DefaultOpen)) {
+	if (ImGui::CollapsingHeader("Point lights")) {
 		ImGui::BeginDisabled(pointLights.size() >= kMaxPointLights);
 		if (ImGui::Button("Add point light")) {
 			PointLight light{};
@@ -1281,7 +1835,7 @@ void update(double time)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Spot lights", ImGuiTreeNodeFlags_DefaultOpen)) {
+	if (ImGui::CollapsingHeader("Spot lights")) {
 		ImGui::BeginDisabled(spotLights.size() >= kMaxSpotLights);
 		if (ImGui::Button("Add spot light")) {
 			SpotLight light{};
@@ -1385,9 +1939,12 @@ void render(const graphics::internal::FrameData& fd)
 		upload(spotLightBuffer, gpuSpots.data(), gpuSpots.size() * sizeof(GpuSpotLight));
 	}
 
-	writeModelUniform(sphereModelBuffer, sphereModelMatrix(), albedo, specularColor, shininess);
-	const Mat4 floorModel = multiply(translation(0.0f, -1.15f, 0.0f), scaling(6.0f));
-	writeModelUniform(floorModelBuffer, floorModel, floorAlbedo, floorSpecular, floorShininess);
+	for (uint32_t i = 0; i < objects.size(); ++i) {
+		writeModelUniform(i, objects[i]);
+	}
+	if (modelBuffer.allocation != VK_NULL_HANDLE) {
+		vmaFlushAllocation(graphics::internal::context.allocator, modelBuffer.allocation, 0, VK_WHOLE_SIZE);
+	}
 
 	std::vector<LineVertex> coneLines;
 	if (showLightGizmos) {
@@ -1428,13 +1985,22 @@ void render(const graphics::internal::FrameData& fd)
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
 	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, litPipeline);
-	VkDescriptorSet sphereSets[] = {sceneSet, sphereSet};
-	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, litPipelineLayout, 0, 2, sphereSets, 0, nullptr);
-	drawIndexed(commandBuffer, sphereMesh);
+	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, litPipelineLayout, 0, 1, &sceneSet, 0, nullptr);
 
-	VkDescriptorSet floorSets[] = {sceneSet, floorSet};
-	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, litPipelineLayout, 0, 2, floorSets, 0, nullptr);
-	drawIndexed(commandBuffer, floorMesh);
+	for (uint32_t i = 0; i < objects.size(); ++i) {
+		const SceneObject& object = objects[i];
+		const int materialIndex = std::clamp(object.material, 0, static_cast<int>(materials.size()) - 1);
+		const uint32_t dynamicOffset = static_cast<uint32_t>(static_cast<VkDeviceSize>(i) * modelStride);
+		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, litPipelineLayout, 1, 1, &materials[materialIndex].set, 1, &dynamicOffset);
+
+		SamplingPush sampling{};
+		sampling.time = elapsedTime;
+		sampling.enabled = object.fancy;
+		sampling.uvScale = fancyUvScale;
+		sampling.pulse = fancyPulse;
+		vkCmdPushConstants(commandBuffer, litPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sampling), &sampling);
+		drawIndexed(commandBuffer, meshFor(object.mesh));
+	}
 
 	if (showLightGizmos) {
 		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, unlitMeshPipeline);
