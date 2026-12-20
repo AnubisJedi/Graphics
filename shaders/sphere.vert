@@ -11,6 +11,8 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 directionalDirection;
     vec4 directionalColor;
     ivec4 lightCounts;
+    mat4 lightViewProjection;
+    mat4 spotViewProjection;
 } scene;
 
 layout(set = 1, binding = 0) uniform ModelData {

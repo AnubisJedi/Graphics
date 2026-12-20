@@ -1,0 +1,67 @@
+% !TeX program = xelatex
+\documentclass[a4paper,12pt]{article}
+
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setmainlanguage{russian}
+\setotherlanguage{english}
+\setmainfont{Times New Roman}
+\setsansfont{Arial}
+\setmonofont{PT Mono}[Scale=0.88]
+
+\usepackage[left=2.5cm,right=1.5cm,top=2cm,bottom=2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{setspace}
+\usepackage{indentfirst}
+\usepackage{hyperref}
+\hypersetup{hidelinks}
+
+\onehalfspacing
+\setlength{\parindent}{1.25cm}
+\emergencystretch=2.5em
+\hyphenpenalty=200
+\exhyphenpenalty=50
+\sloppy
+
+\newcommand{\labheading}[2]{%
+\begin{titlepage}
+  \centering
+  {\large МОСКОВСКИЙ АВИАЦИОННЫЙ ИНСТИТУТ\par}
+  {\large (НАЦИОНАЛЬНЫЙ ИССЛЕДОВАТЕЛЬСКИЙ УНИВЕРСИТЕТ)\par}
+  \vspace{0.8cm}
+  {\normalsize Институт №8 <<Компьютерные науки и прикладная математика>>\par}
+  {\normalsize Кафедра 806 <<Вычислительная математика и программирование>>\par}
+  \vfill
+  {\Large Лабораторная работа №#1\par}
+  \vspace{0.35cm}
+  {\large по курсу <<Компьютерная графика>>\par}
+  \vspace{1.4cm}
+  {\LARGE\bfseries #2\par}
+  \vfill
+  \begin{flushright}
+    Выполнил: М.~И.~Шевченко\\[0.25cm]
+    Группа: М8О-301БВ-24\\[0.25cm]
+    Преподаватель: В.~Д.~Бахарев
+  \end{flushright}
+  \vfill
+  {\large Москва, 2026\par}
+\end{titlepage}
+}
+
+\newcommand{\shot}[2]{%
+\begin{figure}[H]
+  \centering
+  \IfFileExists{images/#1.png}{%
+    \includegraphics[width=0.95\textwidth]{images/#1.png}%
+  }{%
+    \fbox{\parbox[c][5.4cm][c]{0.92\textwidth}{\centering
+      Скриншот программы.\\[0.4em]
+      Файл: \texttt{reports/images/#1.png}}}%
+  }
+  \caption{#2}
+  \label{fig:#1}
+\end{figure}
+}

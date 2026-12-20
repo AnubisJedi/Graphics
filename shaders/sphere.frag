@@ -7,6 +7,8 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 directionalDirection;
     vec4 directionalColor;
     ivec4 lightCounts;
+    mat4 lightViewProjection;
+    mat4 spotViewProjection;
 } scene;
 
 struct PointLight {
@@ -34,6 +36,9 @@ layout(set = 1, binding = 0) uniform ModelData {
     mat4 normalMatrix;
     vec4 specular;
 } modelData;
+
+layout(set = 0, binding = 3) uniform sampler2DShadow directionalShadowMap;
+layout(set = 0, binding = 4) uniform sampler2DShadow spotShadowMap;
 
 layout(set = 1, binding = 1) uniform sampler2D albedoMap;
 layout(set = 1, binding = 2) uniform sampler2D specularMap;
@@ -87,6 +92,30 @@ vec3 blinnPhong(vec3 normal, vec3 viewDir, vec3 lightDir, vec3 lightRgb, float a
     return (diffuse + specular) * lightRgb * attenuation;
 }
 
+float shadowVisibility(sampler2DShadow shadowMap, mat4 lightViewProjection)
+{
+    vec4 clip = lightViewProjection * vec4(fragWorldPos, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    // Hardware 2x2 PCF from the comparison sampler, plus a small extra kernel.
+    float visibility = 0.0;
+    const float texel = 1.0 / 2048.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            visibility += texture(shadowMap, vec3(uv + vec2(float(x), float(y)) * texel, ndc.z));
+        }
+    }
+    return visibility / 9.0;
+}
+
 void main()
 {
     vec3 normal = normalize(fragWorldNormal);
@@ -101,7 +130,8 @@ void main()
     if (dot(travelDir, travelDir) > 0.0) {
         vec3 lightDir = normalize(-travelDir);
         vec3 lightRgb = scene.directionalColor.rgb * scene.directionalColor.a;
-        color += blinnPhong(normal, viewDir, lightDir, lightRgb, 1.0, albedo, specularRgb, shininess);
+        float visibility = shadowVisibility(directionalShadowMap, scene.lightViewProjection);
+        color += blinnPhong(normal, viewDir, lightDir, lightRgb, visibility, albedo, specularRgb, shininess);
     }
 
     for (int i = 0; i < scene.lightCounts.x; ++i) {
@@ -131,7 +161,11 @@ void main()
         }
 
         vec4 packed = spotLights.lights[i].colorIntensity;
-        color += blinnPhong(normal, viewDir, lightDir, packed.rgb * packed.a, spotFactor / dist2, albedo, specularRgb, shininess);
+        float visibility = 1.0;
+        if (i == 0) {
+            visibility = shadowVisibility(spotShadowMap, scene.spotViewProjection);
+        }
+        color += blinnPhong(normal, viewDir, lightDir, packed.rgb * packed.a, visibility * spotFactor / dist2, albedo, specularRgb, shininess);
     }
 
     color += texture(emissiveMap, fragUv).rgb;
